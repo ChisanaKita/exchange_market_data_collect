@@ -112,6 +112,11 @@ BITGET_SPOT_TARGET_SYMBOLS = _symbols(
         "HYPEUSDT",
         "WLDUSDT",
         "ENAUSDT",
+        # Added 2026-12-07; XMRUSDT and RUNEUSDT were requested but have no Bitget spot market
+        "WLFIUSDT",
+        "STRKUSDT",
+        "LITUSDT",
+        "XPLUSDT",
     ],
 )
 BITGET_PERP_TARGET_SYMBOLS = _symbols(
@@ -140,6 +145,14 @@ BITGET_PERP_TARGET_SYMBOLS = _symbols(
         "DXYUSDT",
         "TQQQUSDT",
         "SKHYNIXUSDT",
+        # Added 2026-12-07
+        "XMRUSDT",
+        "WLFIUSDT",
+        "RUNEUSDT",
+        "ENAUSDT",
+        "STRKUSDT",
+        "LITUSDT",
+        "XPLUSDT",
     ],
 )
 # Symbol env vars (from the environment or .env) are ignored; main.py warns about any still set
@@ -161,7 +174,21 @@ PANTHER_TARGET_SYMBOLS = _symbols(
 # 6. OKX (native instrument ids: "-SWAP" perpetuals, "BTC-USD-251226" futures, "BTC-USDT" spot; ADR 0011).
 # Funding rates are collected for "-SWAP" symbols.
 OKX_TARGET_SYMBOLS = _symbols(
-    ["BTC-USDT-SWAP", "ETH-USDT-SWAP"],
+    [
+        "BTC-USDT-SWAP",
+        "ETH-USDT-SWAP",
+        # Added 2026-12-07, spot and perpetual
+        "ENA-USDT",
+        "ENA-USDT-SWAP",
+        "STRK-USDT",
+        "STRK-USDT-SWAP",
+        "LIT-USDT",
+        "LIT-USDT-SWAP",
+        "WLFI-USDT",
+        "WLFI-USDT-SWAP",
+        "XPL-USDT",
+        "XPL-USDT-SWAP",
+    ],
 )
 
 # Registry dictionary mapping exchange keys to target symbol lists
@@ -273,3 +300,4 @@ OKX_REST_URL = os.getenv("OKX_REST_URL", "https://www.okx.com")
 OKX_REST_POLL_INTERVAL_MS = int(os.getenv("OKX_REST_POLL_INTERVAL_MS", "200"))
 # GET /api/v5/market/books allows 40 requests / 2 s / IP
 OKX_REST_RATE_LIMIT_RPS = float(os.getenv("OKX_REST_RATE_LIMIT_RPS", "5.0"))
+
