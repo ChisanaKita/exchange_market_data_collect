@@ -6,6 +6,7 @@ import signal
 from writer import MarketDataWriter
 from uploader import MarketDataUploader
 from collectors.bitget import SPOT as BITGET_SPOT, PERP as BITGET_PERP
+from collectors.binance import SPOT as BINANCE_SPOT, PERP as BINANCE_PERP
 from collectors import (
     HashkeyGlobalCollector,
     HashkeyHkCollector,
@@ -14,7 +15,8 @@ from collectors import (
     GateCollector,
     OSLCollector,
     PantherCollector,
-    OKXCollector
+    OKXCollector,
+    BinanceCollector
 )
 from config import (
     HASHKEY_GLOBAL_TARGET_SYMBOLS,
@@ -27,6 +29,8 @@ from config import (
     OSL_TARGET_SYMBOLS,
     PANTHER_TARGET_SYMBOLS,
     OKX_TARGET_SYMBOLS,
+    BINANCE_SPOT_TARGET_SYMBOLS,
+    BINANCE_PERP_TARGET_SYMBOLS,
     HASHKEY_GLOBAL_WS_URL,
     HASHKEY_GLOBAL_REST_URL,
     HASHKEY_GLOBAL_REST_POLL_INTERVAL_MS,
@@ -66,6 +70,13 @@ from config import (
     OKX_REST_URL,
     OKX_REST_POLL_INTERVAL_MS,
     OKX_REST_RATE_LIMIT_RPS,
+    BINANCE_SPOT_WS_URL,
+    BINANCE_PERP_PUBLIC_WS_URL,
+    BINANCE_PERP_MARKET_WS_URL,
+    BINANCE_SPOT_REST_URL,
+    BINANCE_PERP_REST_URL,
+    BINANCE_REST_POLL_INTERVAL_MS,
+    BINANCE_REST_RATE_LIMIT_RPS,
     LOG_DIR,
     LOG_LEVEL,
     LOG_RETENTION_DAYS,
@@ -175,6 +186,25 @@ class Application:
                 public_ws_url=OKX_PUBLIC_WS_URL,
                 business_ws_url=OKX_BUSINESS_WS_URL,
                 rest_url=OKX_REST_URL
+            ),
+            *(
+                BinanceCollector(
+                    writer=self.writer,
+                    target_symbols=symbols,
+                    market=market,
+                    rest_rate_limit_rps=BINANCE_REST_RATE_LIMIT_RPS,
+                    rest_poll_interval_ms=BINANCE_REST_POLL_INTERVAL_MS,
+                    spot_ws_url=BINANCE_SPOT_WS_URL,
+                    perp_public_ws_url=BINANCE_PERP_PUBLIC_WS_URL,
+                    perp_market_ws_url=BINANCE_PERP_MARKET_WS_URL,
+                    spot_rest_url=BINANCE_SPOT_REST_URL,
+                    perp_rest_url=BINANCE_PERP_REST_URL
+                )
+                for market, symbols in (
+                    (BINANCE_SPOT, BINANCE_SPOT_TARGET_SYMBOLS),
+                    (BINANCE_PERP, BINANCE_PERP_TARGET_SYMBOLS),
+                )
+                if symbols
             )
         ]
 
@@ -223,7 +253,7 @@ class Application:
         )
         await self.monitor.start()
 
-        # Bitget runs one collector per market, so count distinct exchange names
+        # Bitget and Binance run one collector per market, so count distinct exchange names
         exchanges = list(dict.fromkeys(collector.exchange_name for collector in self.collectors))
         logger.info(
             f"Collector started: {len(exchanges)} exchanges active ({', '.join(exchanges)}).",

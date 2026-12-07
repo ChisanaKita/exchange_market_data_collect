@@ -8,6 +8,7 @@ from collectors.base import BaseExchangeCollector
 from collectors.bitget import BitgetCollector, PERP, SPOT, route_for, v3_funding_symbol
 from collectors.gate import GateCollector
 from collectors.okx import OKXCollector
+from collectors.binance import BinanceCollector, PERP as BN_PERP, SPOT as BN_SPOT
 from collectors.panther import PantherCollector
 
 
@@ -406,3 +407,94 @@ def test_gate_funding_is_written_on_change_or_once_a_minute():
         asyncio.run(collector._handle_ws_message(raw))
 
     assert [w["record"]["timestamp"] - t0 for w in writer.records] == [0, 2000, 62000, 63000]
+
+
+# ---------------------------------------------------------------- Binance
+
+
+def _bn(stream, data):
+    return json.dumps({"stream": stream, "data": data})
+
+
+def test_binance_spot_messages_are_normalized():
+    # Captured from wss://stream.binance.com:9443/stream on 2026-12-07; spot depth and bookTicker have no symbol
+    writer = RecordingWriter()
+    collector = BinanceCollector(writer, ["BTCUSDT"], market=BN_SPOT)
+    for raw in (
+        json.dumps({"result": None, "id": 1}),
+        _bn("btcusdt@kline_1m", {"e": "kline", "E": 1796626324017, "s": "BTCUSDT", "k": {
+            "t": 1796626320000, "T": 1796626379999, "s": "BTCUSDT", "i": "1m", "o": "48225.46000000",
+            "c": "48223.37000000", "h": "48230.06000000", "l": "48223.36000000", "v": "0.42919000", "x": False}}),
+        _bn("btcusdt@trade", {"e": "trade", "E": 1796626323761, "s": "BTCUSDT", "t": 6990669647,
+                              "p": "48223.37000000", "q": "0.00070000", "T": 1796626323760, "m": True, "M": True}),
+        _bn("btcusdt@depth20@100ms", {"lastUpdateId": 104774702074, "bids": [["48223.36000000", "0.00132000"]],
+                                      "asks": [["48223.37000000", "1.62597000"]]}),
+        _bn("btcusdt@bookTicker", {"u": 104774702063, "s": "BTCUSDT", "b": "48223.36000000", "B": "0.00132000",
+                                   "a": "48223.37000000", "A": "1.62597000"}),
+    ):
+        asyncio.run(collector._handle_ws_message(raw))
+
+    by_category = {w["category"]: w for w in writer.records}
+    assert list(by_category) == ["kline_1m", "trades", "depth", "bbo"]
+    assert all(w["exchange"] == "binance" and w["symbol"] == "BTCUSDT" and w["market_type"] == "spot"
+               for w in writer.records)
+    kline = by_category["kline_1m"]["record"]
+    assert (kline["open_time"], kline["close_time"], kline["close"], kline["volume"]) == (
+        1796626320000, 1796626379999, 48223.37, 0.42919)
+    trade = by_category["trades"]["record"]
+    assert (trade["timestamp"], trade["side"], trade["trade_id"]) == (1796626323760, "sell", "6990669647")
+    depth = by_category["depth"]["record"]
+    assert (depth["bids"], depth["asks"], depth["version"]) == ([[48223.36, 0.00132]], [[48223.37, 1.62597]],
+                                                                "104774702074")
+    bbo = by_category["bbo"]["record"]
+    assert (bbo["bid_price"], bbo["ask_quantity"], bbo["version"]) == (48223.36, 1.62597, "104774702063")
+
+
+def test_binance_perp_depth_bbo_and_funding():
+    # Captured from wss://fstream.binance.com/{public,market}/stream on 2026-12-07
+    writer = RecordingWriter()
+    collector = BinanceCollector(writer, ["BTCUSDT"], market=BN_PERP)
+
+    def mark(e, r):
+        return _bn("btcusdt@markPrice@1s", {"e": "markPriceUpdate", "E": e, "s": "BTCUSDT", "p": "48197.58",
+                                            "i": "48221.53", "r": r, "T": 1796630400000, "st": 1})
+
+    for raw in (
+        _bn("btcusdt@depth20@100ms", {"e": "depthUpdate", "E": 1796626323327, "T": 1796626323326, "s": "BTCUSDT",
+                                      "U": 12366733240107, "u": 12366733247899, "pu": 12366733239883,
+                                      "b": [["48192.20", "0.956"]], "a": [["48192.30", "3.075"]]}),
+        _bn("btcusdt@bookTicker", {"e": "bookTicker", "u": 12366733247772, "s": "BTCUSDT", "b": "48192.20",
+                                   "B": "0.956", "a": "48192.30", "A": "3.075", "T": 1796626323324,
+                                   "E": 1796626323324}),
+        mark(1796626324007, "-0.00012472"),
+        mark(1796626325007, "-0.00012472"),   # unchanged within 60 s: skipped
+        mark(1796626326007, "-0.00012480"),   # changed: written
+    ):
+        asyncio.run(collector._handle_ws_message(raw))
+
+    assert [w["category"] for w in writer.records] == ["depth", "bbo", "funding_rate", "funding_rate"]
+    assert all(w["market_type"] == "futures" for w in writer.records)
+    depth = writer.records[0]["record"]
+    assert (depth["timestamp"], depth["bids"], depth["asks"], depth["version"]) == (
+        1796626323326, [[48192.2, 0.956]], [[48192.3, 3.075]], "12366733247899")
+    funding = writer.records[2]["record"]
+    assert (funding["timestamp"], funding["rate"], funding["next_funding_time"]) == (
+        1796626324007, -0.00012472, 1796630400000)
+
+
+def test_binance_perp_splits_streams_over_public_and_market():
+    collector = BinanceCollector(RecordingWriter(), ["BTCUSDT"], market=BN_PERP)
+    plan = {url: collector.stream_names(["BTCUSDT"], suffixes) for url, suffixes in collector.connection_plan()}
+    assert plan == {
+        collector.perp_public_ws_url: ["btcusdt@trade", "btcusdt@depth20@100ms", "btcusdt@bookTicker"],
+        collector.perp_market_ws_url: ["btcusdt@kline_1m", "btcusdt@markPrice@1s"],
+    }
+    spot = BinanceCollector(RecordingWriter(), ["BTCUSDT"], market=BN_SPOT)
+    assert [url for url, _ in spot.connection_plan()] == [spot.spot_ws_url]
+    assert spot.monitored_streams() == [("binance", "spot", "BTCUSDT")]
+    assert collector.monitored_streams() == [("binance", "futures", "BTCUSDT")]
+
+
+def test_binance_rejects_unknown_market():
+    with pytest.raises(ValueError):
+        BinanceCollector(RecordingWriter(), ["BTCUSDT"], market="futures")

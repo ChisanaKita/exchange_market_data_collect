@@ -191,6 +191,15 @@ OKX_TARGET_SYMBOLS = _symbols(
     ],
 )
 
+# 7. Binance, one list per market like Bitget (ADR 0012); the same symbol may appear in both.
+# Perpetuals are USD-M (fapi). XMRUSDT and LITUSDT spot were requested but are halted (status BREAK).
+BINANCE_SPOT_TARGET_SYMBOLS = _symbols(
+    ["WLFIUSDT", "RUNEUSDT", "ENAUSDT", "STRKUSDT", "XPLUSDT"],
+)
+BINANCE_PERP_TARGET_SYMBOLS = _symbols(
+    ["XMRUSDT", "WLFIUSDT", "RUNEUSDT", "ENAUSDT", "STRKUSDT", "LITUSDT", "XPLUSDT"],
+)
+
 # Registry dictionary mapping exchange keys to target symbol lists
 EXCHANGE_TARGET_SYMBOLS = {
     "hashkey_global": HASHKEY_GLOBAL_TARGET_SYMBOLS,
@@ -201,6 +210,7 @@ EXCHANGE_TARGET_SYMBOLS = {
     "osl": OSL_TARGET_SYMBOLS,
     "panther": PANTHER_TARGET_SYMBOLS,
     "okx": OKX_TARGET_SYMBOLS,
+    "binance": list(dict.fromkeys(BINANCE_SPOT_TARGET_SYMBOLS + BINANCE_PERP_TARGET_SYMBOLS)),
 }
 
 # --- Connection Settings ---
@@ -301,3 +311,14 @@ OKX_REST_POLL_INTERVAL_MS = int(os.getenv("OKX_REST_POLL_INTERVAL_MS", "200"))
 # GET /api/v5/market/books allows 40 requests / 2 s / IP
 OKX_REST_RATE_LIMIT_RPS = float(os.getenv("OKX_REST_RATE_LIMIT_RPS", "5.0"))
 
+# 8. Binance Settings. USD-M perpetuals use two WebSockets: /public (trades, depth, BBO) and /market
+# (klines, mark price / funding rate).
+BINANCE_SPOT_WS_URL = os.getenv("BINANCE_SPOT_WS_URL", "wss://stream.binance.com:9443/stream")
+BINANCE_PERP_PUBLIC_WS_URL = os.getenv("BINANCE_PERP_PUBLIC_WS_URL", "wss://fstream.binance.com/public/stream")
+BINANCE_PERP_MARKET_WS_URL = os.getenv("BINANCE_PERP_MARKET_WS_URL", "wss://fstream.binance.com/market/stream")
+BINANCE_SPOT_REST_URL = os.getenv("BINANCE_SPOT_REST_URL", "https://api.binance.com")
+BINANCE_PERP_REST_URL = os.getenv("BINANCE_PERP_REST_URL", "https://fapi.binance.com")
+BINANCE_REST_POLL_INTERVAL_MS = int(os.getenv("BINANCE_REST_POLL_INTERVAL_MS", "200"))
+# Applied to the spot and the perp collector separately. Spot depth costs 5 weight of 6000/min, perp depth 2 of
+# 2400/min, so 5 rps uses a quarter of either budget.
+BINANCE_REST_RATE_LIMIT_RPS = float(os.getenv("BINANCE_REST_RATE_LIMIT_RPS", "5.0"))

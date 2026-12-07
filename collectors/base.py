@@ -27,6 +27,25 @@ class AsyncRateLimiter:
             self.last_request_time = asyncio.get_event_loop().time()
 
 
+class FundingThrottle:
+    """Thins out funding rates pushed every second or so (ADR 0011).
+
+    A line is due when the funding fields differ from the last line written for that symbol, or when
+    `heartbeat_ms` (exchange time) have passed since it, so the series keeps at least one line per interval.
+    """
+
+    def __init__(self, heartbeat_ms: int = 60_000):
+        self.heartbeat_ms = heartbeat_ms
+        self.last: Dict[str, Tuple[Tuple[Any, ...], int]] = {}
+
+    def due(self, symbol: str, fields: Tuple[Any, ...], ts: int) -> bool:
+        last = self.last.get(symbol)
+        if last is not None and last[0] == fields and ts - last[1] < self.heartbeat_ms:
+            return False
+        self.last[symbol] = (fields, ts)
+        return True
+
+
 class BaseExchangeCollector:
     exchange_name: str = "base"
 

@@ -1,6 +1,6 @@
 # Multi-Exchange Perpetual Futures Market Data Collector
 
-A high-performance, asynchronous, containerized market data collector designed to capture and archive full-fidelity, real-time perpetual futures market data from **HashKey Global**, **Bullish**, **Bitget**, **Gate.io** and **OKX**. Built in Python using `asyncio`, `websockets`, and `aiohttp`, this application gathers, normalizes, and segments market data into program-friendly JSON Lines (`.jsonl`) files.
+A high-performance, asynchronous, containerized market data collector designed to capture and archive full-fidelity, real-time perpetual futures market data from **HashKey Global**, **Bullish**, **Bitget**, **Binance**, **Gate.io** and **OKX**. Built in Python using `asyncio`, `websockets`, and `aiohttp`, this application gathers, normalizes, and segments market data into program-friendly JSON Lines (`.jsonl`) files.
 
 At the end of each UTC calendar day, the program compresses the full 24-hour directory into a `.zip` archive, uploads it to AWS S3, and purges the local cache to maintain a flat disk signature on the host.
 
@@ -18,6 +18,7 @@ graph TD
         BG_COL[Bitget Collector]
         GT_COL[Gate Collector]
         OKX_COL[OKX Collector]
+        BN_COL[Binance Collector]
     end
 
     subgraph Data Flow
@@ -26,6 +27,7 @@ graph TD
         BG_COL -->|Unified Records| Writer
         GT_COL -->|Unified Records| Writer
         OKX_COL -->|Unified Records| Writer
+        BN_COL -->|Unified Records| Writer
         
         Writer -->|Line-buffered write| Cache[(Local Disk Cache)]
     end
@@ -49,6 +51,58 @@ graph TD
 5. **Data Integrity**: File writes are **line-buffered** (`buffering=1`). In the event of a system or container crash, data is already committed to disk and will not be lost.
 6. **Dynamic Day Transitions**: At exactly `00:00:00 UTC`, the writer closes active file handles for the completed day and opens handles for the new day, avoiding race conditions.
 7. **Zero-Maintenance Disk Signature**: Completed days are zipped, uploaded to S3, and deleted locally. If the container goes offline, it automatically retroactively zips and uploads any missed days once it restarts.
+
+---
+
+## 🧩 Exchange Function Matrix
+
+Which files each collector writes, per `<exchange>/<symbol>/<market_type>/` folder. Perpetuals are written as
+`market_type` `futures`. REST order books are 20 levels everywhere they are polled.
+
+| Exchange | Markets | `kline_1m` (WS) | `trades` | `depth` (WS) | `bbo` | `orderbook_rest` | `kline_1m_rest` | `funding_rate` |
+|---|---|---|---|---|---|---|---|---|
+| Hashkey Global | perp | ✓ | ✓ | ✓ | ✓ | ✓ | - | - |
+| Hashkey HK | spot | ✓ | ✓ | ✓ | ✓ | ✓ | - | - |
+| Hashkey MENA | spot, perp | ✓ | ✓ | ✓ | ✓ | ✓ | - | ✓ REST poll |
+| Bitget | spot, perp | ✓ | ✓ | ✓ | ✓ | ✓ | - | ✓ perp, ~60 s |
+| Binance | spot, perp | ✓ | ✓ | ✓ 20 lvl | ✓ | ✓ | - | ✓ perp, on change + 60 s |
+| OKX | spot, perp | ✓ | ✓ per fill | ✓ 5 lvl | ✓ | ✓ | - | ✓ perp, ~60 s |
+| Gate.io | perp | ✓ | ✓ | ✓ 20 lvl | ✓ | ✓ | - | ✓ on change + 60 s |
+| OSL | spot | - | ✓ | ✓ 15 lvl | ✓ | - | ✓ | - |
+| Panther | spot | - | ✓ | ✓ 20 lvl | ✓ | ✓ | ✓ | - |
+
+Notes:
+- **Funding cadence** (see [ADR 0011](docs/adr/0011-funding-rates-and-okx-collector.md)): "on change + 60 s" means a
+  line whenever the rate or next settlement time changes, and at least one a minute.
+- **Panther** needs API credentials and is skipped without them ([ADR 0004](docs/adr/0004-panther-collector.md)).
+- **Bitget** coin-margined perpetuals (`_CM`) and every perpetual's funding rate use the v3 WebSocket
+  ([ADR 0009](docs/adr/0009-bitget-spot-and-perp-lists-and-v3-coin-margined.md)).
+
+---
+
+## 🎯 Target Symbols
+
+Native exchange names, set only in `config.py` ([ADR 0010](docs/adr/0010-symbols-only-in-config-py.md)). Change them there
+and redeploy; keep this table in step.
+
+| Exchange | Market | Count | Symbols |
+|---|---|---|---|
+| Hashkey Global | perp | 2 | `BTCUSDT-PERPETUAL`, `ETHUSDT-PERPETUAL` |
+| Hashkey HK | spot | 11 | `BTCUSD`, `BTCUSDT`, `ETHUSD`, `ETHUSDT`, `SOLUSD`, `AVAXUSD`, `XRPUSD`, `LINKUSD`, `ARBUSD`, `USDTUSD`, `USDTHKD` |
+| Hashkey MENA | perp | 6 | `BTCUSDT-PERPETUAL`, `ETHUSDT-PERPETUAL`, `SKHYNIXUSDT-PERPETUAL`, `QQQUSDT-PERPETUAL`, `SPCXUSDT-PERPETUAL`, `SOXLUSDT-PERPETUAL` |
+| Hashkey MENA | spot | 2 | `USDTUSDC`, `USDTAED` |
+| Bitget | spot | 23 | `BTCUSDT`, `ETHUSDT`, `SOLUSDT`, `XRPUSDT`, `BNBUSDT`, `ADAUSDT`, `TRXUSDT`, `NEARUSDT`, `SUIUSDT`, `BGBUSDT`, `USDCUSDT`, `USDGOUSDT`, `DOGEUSDT`, `PEPEUSDT`, `XAUTUSDT`, `ZECUSDT`, `HYPEUSDT`, `WLDUSDT`, `ENAUSDT`, `WLFIUSDT`, `STRKUSDT`, `LITUSDT`, `XPLUSDT` |
+| Bitget | perp | 31 | `BTCUSDT`, `ETHUSDT`, `SOLUSDT`, `HYPEUSDT`, `HYPEPERP`, `NEARUSDT`, `LISTAUSDT`, `BTCUSD_CM`, `NVDAUSDT`, `TSLAUSDT`, `AAPLUSDT`, `METAUSDT`, `AMZNUSDT`, `MSTRUSDT`, `PLTRUSDT`, `HONHAIUSDT`, `MEDIATEKUSDT`, `OPENAIUSDT`, `BZUSDT`, `CLUSDT`, `NATGASUSDT`, `DXYUSDT`, `TQQQUSDT`, `SKHYNIXUSDT`, `XMRUSDT`, `WLFIUSDT`, `RUNEUSDT`, `ENAUSDT`, `STRKUSDT`, `LITUSDT`, `XPLUSDT` |
+| Binance | spot | 5 | `WLFIUSDT`, `RUNEUSDT`, `ENAUSDT`, `STRKUSDT`, `XPLUSDT` |
+| Binance | perp | 7 | `XMRUSDT`, `WLFIUSDT`, `RUNEUSDT`, `ENAUSDT`, `STRKUSDT`, `LITUSDT`, `XPLUSDT` |
+| OKX | spot | 5 | `ENA-USDT`, `STRK-USDT`, `LIT-USDT`, `WLFI-USDT`, `XPL-USDT` |
+| OKX | perp | 7 | `BTC-USDT-SWAP`, `ETH-USDT-SWAP`, `ENA-USDT-SWAP`, `STRK-USDT-SWAP`, `LIT-USDT-SWAP`, `WLFI-USDT-SWAP`, `XPL-USDT-SWAP` |
+| Gate.io | perp | 3 | `BTC_USDT`, `ETH_USDT`, `BTC_USD` |
+| OSL | spot | 2 | `BTCUSD`, `USDTUSD` |
+| Panther | spot | 4 | `USDT-USD`, `USDT-HKD`, `BTC-USD`, `ETH-USD` |
+
+Requested on 2026-12-07 but skipped because the market does not exist or is halted: Bitget spot `XMRUSDT` and `RUNEUSDT`
+(not listed), Binance spot `XMRUSDT` and `LITUSDT` (status `BREAK`).
 
 ---
 
@@ -82,6 +136,8 @@ The zipped file uploaded to S3 contains the following program-friendly nested hi
     │   │   └── futures/    # includes funding_rate.jsonl
     │   │       └── ...
     │   └── ...
+    ├── binance/            # spot and futures, like bitget
+    │   └── ...
     ├── gate/
     │   ├── BTC_USDT/
     │   │   └── futures/    # includes funding_rate.jsonl
@@ -105,7 +161,7 @@ Every line in the `.jsonl` file is a valid self-contained JSON object. All files
 {
   "timestamp": 1781568000000,
   "datetime": "2026-06-18T16:00:00.000000Z",
-  "exchange": "hashkey", // HK; or "hashkey_global", "hashkey_mena", "bitget", "gate", "osl", "panther", "okx"
+  "exchange": "hashkey", // HK; or "hashkey_global", "hashkey_mena", "bitget", "gate", "osl", "panther", "okx", "binance"
   "symbol": "BTCUSDT-PERPETUAL",
   "market_type": "futures",
   "category": "<stream_category>"
@@ -203,7 +259,7 @@ High-frequency order book snapshot fetched via REST API (by default every 200 ms
 }
 ```
 
-### 6. Funding Rate (`category: "funding_rate"`, perpetuals on Hashkey MENA, Bitget, Gate.io and OKX)
+### 6. Funding Rate (`category: "funding_rate"`, perpetuals on Hashkey MENA, Bitget, Binance, Gate.io and OKX)
 Current funding rate per perpetual. `rate` is the rate for the period that settles at `next_funding_time` (ms). How it is collected differs per exchange ([ADR 0011](docs/adr/0011-funding-rates-and-okx-collector.md)):
 
 | Exchange | Source | When a line is written | `timestamp` |
@@ -211,6 +267,7 @@ Current funding rate per perpetual. `rate` is the rate for the period that settl
 | Hashkey MENA | REST `GET /api/v2/futures/fundingRate`, polled sequentially with a 500 ms delay between symbols | every poll | query time |
 | Bitget (perp) | v3 WS `funding-rate` topic, for every perpetual | on subscribe, then about every 60 s | push `ts` |
 | Gate.io | WS `futures.tickers` (`funding_rate`, `funding_next_apply`) | when the funding fields change, and at least every 60 s | ticker `t` |
+| Binance (perp) | WS `markPrice@1s` (`r`, `T`) | when the funding fields change, and at least every 60 s | push `E` |
 | OKX (`-SWAP`) | WS `funding-rate` channel (`fundingRate`, `fundingTime`) | every push, about once a minute | push `ts` |
 
 ```json
@@ -226,6 +283,13 @@ Current funding rate per perpetual. `rate` is the rate for the period that settl
   "raw": { ... }
 }
 ```
+
+---
+
+### Binance (spot and USD-M perpetual)
+
+One collector per market, as for Bitget. Spot uses one combined-stream connection (`wss://stream.binance.com:9443/stream`): `kline_1m`, `trade`, `depth20@100ms`, `bookTicker`. Perpetuals use two, because Binance split the USD-M WebSocket: `/public/stream` (`trade`, `depth20@100ms`, `bookTicker`) and `/market/stream` (`kline_1m`, `markPrice@1s` -> `funding_rate`). REST depth: `GET /api/v3/depth` (spot) and `GET /fapi/v1/depth` (perp), 20 levels.
+Spot depth and spot BBO pushes carry no time, so their `timestamp` is the receive time. See [ADR 0012](docs/adr/0012-binance-collector.md).
 
 ---
 
@@ -285,6 +349,10 @@ Adjust parameters by copying `.env.example` to `.env` or setting system environm
 | `BITGET_WS_URL` / `BITGET_V3_WS_URL` | Bitget v2 public WebSocket, and the v3 one used for coin-margined (`_CM`) perpetuals and for every perpetual's funding rate | `wss://ws.bitget.com/v2/ws/public` / `wss://ws.bitget.com/v3/ws/public` |
 | `GATE_REST_POLL_INTERVAL_MS` | Frequency of Gate.io REST depth requests in milliseconds | `200` |
 | `GATE_REST_RATE_LIMIT_RPS` | Global safety cap of requests per second for Gate.io REST queries | `2.0` |
+| `BINANCE_SPOT_WS_URL` | Binance spot combined-stream WebSocket | `wss://stream.binance.com:9443/stream` |
+| `BINANCE_PERP_PUBLIC_WS_URL` / `BINANCE_PERP_MARKET_WS_URL` | Binance USD-M WebSockets: public (trades, depth, BBO) and market (klines, funding) | `wss://fstream.binance.com/public/stream` / `wss://fstream.binance.com/market/stream` |
+| `BINANCE_SPOT_REST_URL` / `BINANCE_PERP_REST_URL` | Binance spot and USD-M REST base URLs | `https://api.binance.com` / `https://fapi.binance.com` |
+| `BINANCE_REST_POLL_INTERVAL_MS` / `BINANCE_REST_RATE_LIMIT_RPS` | Binance REST depth poll interval and request cap, per collector (spot depth weighs 5 of 6000/min, perp 2 of 2400/min) | `200` / `5.0` |
 | `OKX_PUBLIC_WS_URL` / `OKX_BUSINESS_WS_URL` | OKX public WebSocket (depth, BBO, funding rate) and business WebSocket (candles, trades) | `wss://ws.okx.com/ws/v5/public` / `wss://ws.okx.com/ws/v5/business` |
 | `OKX_REST_URL` | OKX REST base URL | `https://www.okx.com` |
 | `OKX_REST_POLL_INTERVAL_MS` / `OKX_REST_RATE_LIMIT_RPS` | OKX REST depth poll interval and request cap (`/market/books` allows 40 requests / 2 s / IP) | `200` / `5.0` |

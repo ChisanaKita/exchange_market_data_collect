@@ -1,6 +1,6 @@
 # 0011. Funding rates for Bitget, Gate.io and OKX, and an OKX collector
 
-- Status: Accepted
+- Status: Accepted (funding throttle moved to `FundingThrottle` in ADR 0012)
 - Date: 2026-12-07
 - Extends: [0009](0009-bitget-spot-and-perp-lists-and-v3-coin-margined.md) (Bitget v3 use)
 
