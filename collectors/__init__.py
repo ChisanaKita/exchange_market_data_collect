@@ -5,6 +5,7 @@ from collectors.bitget import BitgetCollector
 from collectors.gate import GateCollector
 from collectors.osl import OSLCollector
 from collectors.panther import PantherCollector
+from collectors.okx import OKXCollector
 
 __all__ = [
     "BaseExchangeCollector",
@@ -14,5 +15,6 @@ __all__ = [
     "BitgetCollector",
     "GateCollector",
     "OSLCollector",
-    "PantherCollector"
+    "PantherCollector",
+    "OKXCollector"
 ]

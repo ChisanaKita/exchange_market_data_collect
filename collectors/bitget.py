@@ -9,6 +9,9 @@ under exchange "bitget" with market_type "spot" or "futures". Perpetuals are rou
 - anything else is USDT-margined (USDT-FUTURES on the v2 WebSocket).
 
 REST depth for every market comes from the v3 orderbook endpoint.
+
+Funding rates for every perpetual come from the v3 `funding-rate` topic, on v3 connections of their own
+(ADR 0011): the v2 WebSocket has no funding channel.
 """
 import asyncio
 import json
@@ -31,6 +34,8 @@ PERP = "perp"
 
 # Each symbol takes 4 channels; Bitget advises fewer than 50 channels per connection
 WS_SYMBOLS_PER_CONNECTION = 12
+# Funding connections carry one channel per symbol
+WS_FUNDING_SYMBOLS_PER_CONNECTION = 48
 
 
 @dataclass(frozen=True)
@@ -38,6 +43,13 @@ class BitgetRoute:
     ws_version: str  # "v2" or "v3"
     ws_inst_type: str  # instType sent in WebSocket subscriptions
     rest_category: str  # category for GET /api/v3/market/orderbook
+
+
+def v3_funding_symbol(symbol: str) -> str:
+    """Name the v3 funding-rate push uses for a native symbol: USDC perps "HYPEPERP" are pushed as "HYPEUSDC"."""
+    if symbol.endswith("PERP"):
+        return symbol[:-len("PERP")] + "USDC"
+    return symbol
 
 
 def route_for(market: str, symbol: str) -> BitgetRoute:
@@ -75,6 +87,10 @@ class BitgetCollector(BaseExchangeCollector):
         self.market = market
         self.market_type = "spot" if market == SPOT else "futures"
         self.routes: Dict[str, BitgetRoute] = {symbol: route_for(market, symbol) for symbol in target_symbols}
+        # v3 funding-rate push symbol -> configured symbol (only perpetuals have funding)
+        self.funding_symbols: Dict[str, str] = (
+            {v3_funding_symbol(symbol): symbol for symbol in target_symbols} if market == PERP else {}
+        )
         self.ws_url = ws_url
         self.v3_ws_url = v3_ws_url
         self.rest_url = rest_url
@@ -105,6 +121,17 @@ class BitgetCollector(BaseExchangeCollector):
                         )
                     )
                 )
+        for chunk in _chunks(list(self.funding_symbols.values()), WS_FUNDING_SYMBOLS_PER_CONNECTION):
+            tasks.append(
+                asyncio.create_task(
+                    self._run_ws_loop(
+                        ws_url=self.v3_ws_url,
+                        subscribe_func=partial(self._subscribe_funding, chunk),
+                        heartbeat_func=self._run_ws_heartbeat,
+                        message_handler_func=self._handle_v3_ws_message
+                    )
+                )
+            )
         return tasks
 
     async def _run_ws_heartbeat(self, ws):
@@ -142,6 +169,15 @@ class BitgetCollector(BaseExchangeCollector):
                 {"instType": inst_type, "topic": "books1", "symbol": symbol}
             ])
         self.logger.info(f"Subscribing to Bitget v3 WS: {len(args)} channels")
+        await ws.send(json.dumps({"op": "subscribe", "args": args}))
+
+    async def _subscribe_funding(self, symbols: List[str], ws):
+        # v3 instType is the lowercase REST category: usdt-futures, usdc-futures, coin-futures
+        args = [
+            {"instType": self.routes[symbol].rest_category.lower(), "topic": "funding-rate", "symbol": symbol}
+            for symbol in symbols
+        ]
+        self.logger.info(f"Subscribing to Bitget v3 WS funding rates: {len(args)} channels")
         await ws.send(json.dumps({"op": "subscribe", "args": args}))
 
     def _parse_bids_asks(self, bids_or_asks_list: Any) -> List[List[float]]:
@@ -233,6 +269,11 @@ class BitgetCollector(BaseExchangeCollector):
                 for bbo in data:
                     await self._write_bbo(symbol, int(bbo.get("ts") or push_ts), bbo.get("b", []),
                                           bbo.get("a", []), bbo.get("seq"), msg)
+            elif topic == "funding-rate":
+                # A snapshot on subscribe, then again about every 60 s
+                for funding in data:
+                    await self._write_funding_rate(self.funding_symbols.get(symbol, symbol), int(push_ts),
+                                                   funding, msg)
         except Exception as e:
             self.logger.error(f"Error parsing Bitget v3 WS message: {e}", exc_info=True)
 
@@ -301,6 +342,21 @@ class BitgetCollector(BaseExchangeCollector):
                 "ask_price": float(ask[0]),
                 "ask_quantity": float(ask[1]),
                 "version": str(seq or ""),
+                "raw": msg
+            }
+        )
+
+    async def _write_funding_rate(self, symbol, ts, funding, msg):
+        next_update = funding.get("nextUpdate")
+        await self.writer.write(
+            exchange=self.exchange_name,
+            symbol=symbol,
+            market_type=self.market_type,
+            category="funding_rate",
+            record={
+                "timestamp": ts,
+                "rate": float(funding["fundingRate"]),
+                "next_funding_time": int(next_update) if next_update else None,
                 "raw": msg
             }
         )

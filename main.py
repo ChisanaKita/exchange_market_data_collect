@@ -13,7 +13,8 @@ from collectors import (
     BitgetCollector,
     GateCollector,
     OSLCollector,
-    PantherCollector
+    PantherCollector,
+    OKXCollector
 )
 from config import (
     HASHKEY_GLOBAL_TARGET_SYMBOLS,
@@ -25,6 +26,7 @@ from config import (
     GATE_TARGET_SYMBOLS,
     OSL_TARGET_SYMBOLS,
     PANTHER_TARGET_SYMBOLS,
+    OKX_TARGET_SYMBOLS,
     HASHKEY_GLOBAL_WS_URL,
     HASHKEY_GLOBAL_REST_URL,
     HASHKEY_GLOBAL_REST_POLL_INTERVAL_MS,
@@ -59,6 +61,11 @@ from config import (
     PANTHER_PASSPHRASE,
     PANTHER_REST_POLL_INTERVAL_MS,
     PANTHER_REST_RATE_LIMIT_RPS,
+    OKX_PUBLIC_WS_URL,
+    OKX_BUSINESS_WS_URL,
+    OKX_REST_URL,
+    OKX_REST_POLL_INTERVAL_MS,
+    OKX_REST_RATE_LIMIT_RPS,
     LOG_DIR,
     LOG_LEVEL,
     LOG_RETENTION_DAYS,
@@ -159,6 +166,15 @@ class Application:
                 rest_url=OSL_REST_URL,
                 rest_rate_limit_rps=OSL_REST_RATE_LIMIT_RPS,
                 rest_poll_interval_ms=OSL_REST_POLL_INTERVAL_MS
+            ),
+            OKXCollector(
+                writer=self.writer,
+                target_symbols=OKX_TARGET_SYMBOLS,
+                rest_rate_limit_rps=OKX_REST_RATE_LIMIT_RPS,
+                rest_poll_interval_ms=OKX_REST_POLL_INTERVAL_MS,
+                public_ws_url=OKX_PUBLIC_WS_URL,
+                business_ws_url=OKX_BUSINESS_WS_URL,
+                rest_url=OKX_REST_URL
             )
         ]
 

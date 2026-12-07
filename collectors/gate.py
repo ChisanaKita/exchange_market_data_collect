@@ -2,7 +2,7 @@ import asyncio
 import json
 import logging
 from datetime import datetime, timezone
-from typing import List, Dict, Any
+from typing import Any, Dict, List, Tuple
 
 from collectors.base import BaseExchangeCollector
 from writer import MarketDataWriter
@@ -11,6 +11,10 @@ from writer import MarketDataWriter
 GATE_USDT_WS_URL = "wss://fx-ws.gateio.ws/v4/ws/usdt"
 GATE_BTC_WS_URL = "wss://fx-ws.gateio.ws/v4/ws/btc"
 GATE_REST_URL = "https://fx-api.gateio.ws/api/v4"
+
+# futures.tickers pushes about once a second. A funding line is written when the funding fields change, and
+# otherwise at most once per this interval, so the series stays regular without a line per tick (ADR 0011).
+FUNDING_HEARTBEAT_MS = 60_000
 
 
 class GateCollector(BaseExchangeCollector):
@@ -30,6 +34,8 @@ class GateCollector(BaseExchangeCollector):
         self.usdt_ws_url = usdt_ws_url
         self.btc_ws_url = btc_ws_url
         self.rest_url = rest_url
+        # contract -> (funding fields last written, ticker time of that write)
+        self.last_funding: Dict[str, Tuple[Tuple[Any, ...], int]] = {}
 
     def get_settle(self, symbol: str) -> str:
         """Determine settlement currency for REST / WS routing."""
@@ -84,7 +90,7 @@ class GateCollector(BaseExchangeCollector):
     async def _subscribe_ws_streams(self, ws, symbols: List[str]):
         """Send subscription payloads for target symbols."""
         for symbol in symbols:
-            # Subscribe to 4 required public data streams
+            # Subscribe to the required public data streams
             subscriptions = [
                 {
                     "time": int(datetime.now(timezone.utc).timestamp()),
@@ -107,6 +113,13 @@ class GateCollector(BaseExchangeCollector):
                 {
                     "time": int(datetime.now(timezone.utc).timestamp()),
                     "channel": "futures.book_ticker",
+                    "event": "subscribe",
+                    "payload": [symbol]
+                },
+                {
+                    # Funding rate comes from the ticker (about one push a second per contract)
+                    "time": int(datetime.now(timezone.utc).timestamp()),
+                    "channel": "futures.tickers",
                     "event": "subscribe",
                     "payload": [symbol]
                 }
@@ -263,8 +276,41 @@ class GateCollector(BaseExchangeCollector):
                     }
                 )
 
+            # 5. Handle funding rate (futures.tickers)
+            elif channel == "futures.tickers":
+                items = result if isinstance(result, list) else [result]
+                for ticker in items:
+                    exchange_symbol = ticker.get("contract")
+                    if not exchange_symbol or ticker.get("funding_rate") in (None, ""):
+                        continue
+                    ts = int(ticker.get("t") or msg.get("time_ms", 0))
+                    if not self._funding_due(exchange_symbol, ticker, ts):
+                        continue
+                    next_apply = ticker.get("funding_next_apply")  # seconds
+                    await self.writer.write(
+                        exchange=self.exchange_name,
+                        symbol=exchange_symbol,
+                        market_type="futures",
+                        category="funding_rate",
+                        record={
+                            "timestamp": ts,
+                            "rate": float(ticker["funding_rate"]),
+                            "next_funding_time": int(next_apply) * 1000 if next_apply else None,
+                            "raw": msg
+                        }
+                    )
+
         except Exception as e:
             self.logger.error(f"Error parsing Gate.io WS message: {e}", exc_info=True)
+
+    def _funding_due(self, contract: str, ticker: Dict[str, Any], ts: int) -> bool:
+        """True (and remembered) when the funding fields changed or FUNDING_HEARTBEAT_MS passed since the last line."""
+        fields = (ticker.get("funding_rate"), ticker.get("funding_next_apply"), ticker.get("funding_interval"))
+        last = self.last_funding.get(contract)
+        if last is not None and last[0] == fields and ts - last[1] < FUNDING_HEARTBEAT_MS:
+            return False
+        self.last_funding[contract] = (fields, ts)
+        return True
 
     async def _fetch_and_write_rest(self, symbol: str):
         """Fetch depth from Gate.io REST API and write to storage."""

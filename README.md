@@ -1,6 +1,6 @@
 # Multi-Exchange Perpetual Futures Market Data Collector
 
-A high-performance, asynchronous, containerized market data collector designed to capture and archive full-fidelity, real-time perpetual futures market data from **HashKey Global**, **Bullish**, **Bitget**, and **Gate.io**. Built in Python using `asyncio`, `websockets`, and `aiohttp`, this application gathers, normalizes, and segments market data into program-friendly JSON Lines (`.jsonl`) files.
+A high-performance, asynchronous, containerized market data collector designed to capture and archive full-fidelity, real-time perpetual futures market data from **HashKey Global**, **Bullish**, **Bitget**, **Gate.io** and **OKX**. Built in Python using `asyncio`, `websockets`, and `aiohttp`, this application gathers, normalizes, and segments market data into program-friendly JSON Lines (`.jsonl`) files.
 
 At the end of each UTC calendar day, the program compresses the full 24-hour directory into a `.zip` archive, uploads it to AWS S3, and purges the local cache to maintain a flat disk signature on the host.
 
@@ -17,6 +17,7 @@ graph TD
         BL_COL[Bullish Collector]
         BG_COL[Bitget Collector]
         GT_COL[Gate Collector]
+        OKX_COL[OKX Collector]
     end
 
     subgraph Data Flow
@@ -24,6 +25,7 @@ graph TD
         BL_COL -->|Unified Records| Writer
         BG_COL -->|Unified Records| Writer
         GT_COL -->|Unified Records| Writer
+        OKX_COL -->|Unified Records| Writer
         
         Writer -->|Line-buffered write| Cache[(Local Disk Cache)]
     end
@@ -77,12 +79,17 @@ The zipped file uploaded to S3 contains the following program-friendly nested hi
     │   ├── BTCUSDT/
     │   │   ├── spot/       # same symbol can be in both markets
     │   │   │   └── ...
-    │   │   └── futures/
+    │   │   └── futures/    # includes funding_rate.jsonl
     │   │       └── ...
     │   └── ...
-    └── gate/
-        ├── BTC_USDT/
-        │   └── futures/
+    ├── gate/
+    │   ├── BTC_USDT/
+    │   │   └── futures/    # includes funding_rate.jsonl
+    │   │       └── ...
+    │   └── ...
+    └── okx/
+        ├── BTC-USDT-SWAP/
+        │   └── futures/    # includes funding_rate.jsonl
         │       └── ...
         └── ...
 ```
@@ -98,7 +105,7 @@ Every line in the `.jsonl` file is a valid self-contained JSON object. All files
 {
   "timestamp": 1781568000000,
   "datetime": "2026-06-18T16:00:00.000000Z",
-  "exchange": "hashkey", // HK; or "hashkey_global", "hashkey_mena", "bitget", "gate", "osl", "panther"
+  "exchange": "hashkey", // HK; or "hashkey_global", "hashkey_mena", "bitget", "gate", "osl", "panther", "okx"
   "symbol": "BTCUSDT-PERPETUAL",
   "market_type": "futures",
   "category": "<stream_category>"
@@ -196,8 +203,16 @@ High-frequency order book snapshot fetched via REST API (by default every 200 ms
 }
 ```
 
-### 6. REST Funding Rate (`category: "funding_rate"`, Hashkey MENA only)
-Current funding rate per perpetual, polled sequentially via `GET /api/v2/futures/fundingRate` with a 500 ms delay between symbols. `timestamp` is the query time.
+### 6. Funding Rate (`category: "funding_rate"`, perpetuals on Hashkey MENA, Bitget, Gate.io and OKX)
+Current funding rate per perpetual. `rate` is the rate for the period that settles at `next_funding_time` (ms). How it is collected differs per exchange ([ADR 0011](docs/adr/0011-funding-rates-and-okx-collector.md)):
+
+| Exchange | Source | When a line is written | `timestamp` |
+|---|---|---|---|
+| Hashkey MENA | REST `GET /api/v2/futures/fundingRate`, polled sequentially with a 500 ms delay between symbols | every poll | query time |
+| Bitget (perp) | v3 WS `funding-rate` topic, for every perpetual | on subscribe, then about every 60 s | push `ts` |
+| Gate.io | WS `futures.tickers` (`funding_rate`, `funding_next_apply`) | when the funding fields change, and at least every 60 s | ticker `t` |
+| OKX (`-SWAP`) | WS `funding-rate` channel (`fundingRate`, `fundingTime`) | every push, about once a minute | push `ts` |
+
 ```json
 {
   "timestamp": 1789365000000,
@@ -211,6 +226,13 @@ Current funding rate per perpetual, polled sequentially via `GET /api/v2/futures
   "raw": { ... }
 }
 ```
+
+---
+
+### OKX (API v5)
+
+OKX is collected from public v5 data. `/ws/v5/public`: `books5` -> `depth`, `bbo-tbt` -> `bbo`, `funding-rate` -> `funding_rate` (swaps only). `/ws/v5/business`: `candle1m` -> `kline_1m`, `trades-all` -> `trades` (one line per fill). REST `GET /api/v5/market/books` (20 levels) -> `orderbook_rest`.
+Symbols are native instrument ids (`BTC-USDT-SWAP`). Derivative sizes and kline volume are in contracts, as on Gate.io. See [ADR 0011](docs/adr/0011-funding-rates-and-okx-collector.md).
 
 ---
 
@@ -260,9 +282,12 @@ Adjust parameters by copying `.env.example` to `.env` or setting system environm
 | `HASHKEY_MENA_FUNDING_RATE_DELAY_MS` | Delay between sequential Hashkey MENA funding rate queries (one perpetual per query) | `500` |
 | `BITGET_REST_POLL_INTERVAL_MS` | Frequency of Bitget REST depth requests in milliseconds | `200` |
 | `BITGET_REST_RATE_LIMIT_RPS` | Cap of Bitget REST requests per second, applied to the spot and the perp collector separately (the orderbook endpoint allows 20 req/s/IP) | `5.0` |
-| `BITGET_WS_URL` / `BITGET_V3_WS_URL` | Bitget v2 public WebSocket, and the v3 one used only for coin-margined (`_CM`) perpetuals | `wss://ws.bitget.com/v2/ws/public` / `wss://ws.bitget.com/v3/ws/public` |
+| `BITGET_WS_URL` / `BITGET_V3_WS_URL` | Bitget v2 public WebSocket, and the v3 one used for coin-margined (`_CM`) perpetuals and for every perpetual's funding rate | `wss://ws.bitget.com/v2/ws/public` / `wss://ws.bitget.com/v3/ws/public` |
 | `GATE_REST_POLL_INTERVAL_MS` | Frequency of Gate.io REST depth requests in milliseconds | `200` |
 | `GATE_REST_RATE_LIMIT_RPS` | Global safety cap of requests per second for Gate.io REST queries | `2.0` |
+| `OKX_PUBLIC_WS_URL` / `OKX_BUSINESS_WS_URL` | OKX public WebSocket (depth, BBO, funding rate) and business WebSocket (candles, trades) | `wss://ws.okx.com/ws/v5/public` / `wss://ws.okx.com/ws/v5/business` |
+| `OKX_REST_URL` | OKX REST base URL | `https://www.okx.com` |
+| `OKX_REST_POLL_INTERVAL_MS` / `OKX_REST_RATE_LIMIT_RPS` | OKX REST depth poll interval and request cap (`/market/books` allows 40 requests / 2 s / IP) | `200` / `5.0` |
 
 ---
 

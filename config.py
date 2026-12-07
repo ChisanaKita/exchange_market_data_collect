@@ -158,6 +158,12 @@ PANTHER_TARGET_SYMBOLS = _symbols(
     ["USDT-USD", "USDT-HKD", "BTC-USD", "ETH-USD"],
 )
 
+# 6. OKX (native instrument ids: "-SWAP" perpetuals, "BTC-USD-251226" futures, "BTC-USDT" spot; ADR 0011).
+# Funding rates are collected for "-SWAP" symbols.
+OKX_TARGET_SYMBOLS = _symbols(
+    ["BTC-USDT-SWAP", "ETH-USDT-SWAP"],
+)
+
 # Registry dictionary mapping exchange keys to target symbol lists
 EXCHANGE_TARGET_SYMBOLS = {
     "hashkey_global": HASHKEY_GLOBAL_TARGET_SYMBOLS,
@@ -167,6 +173,7 @@ EXCHANGE_TARGET_SYMBOLS = {
     "gate": GATE_TARGET_SYMBOLS,
     "osl": OSL_TARGET_SYMBOLS,
     "panther": PANTHER_TARGET_SYMBOLS,
+    "okx": OKX_TARGET_SYMBOLS,
 }
 
 # --- Connection Settings ---
@@ -258,3 +265,11 @@ PANTHER_PASSPHRASE = os.getenv("PANTHER_PASSPHRASE", "")
 PANTHER_REST_POLL_INTERVAL_MS = int(os.getenv("PANTHER_REST_POLL_INTERVAL_MS", "200"))
 # The documented limit is 2 rps/IP across all REST endpoints
 PANTHER_REST_RATE_LIMIT_RPS = float(os.getenv("PANTHER_REST_RATE_LIMIT_RPS", "1.5"))
+
+# 7. OKX Settings. Candles and trades are on the business endpoint, everything else on public.
+OKX_PUBLIC_WS_URL = os.getenv("OKX_PUBLIC_WS_URL", "wss://ws.okx.com/ws/v5/public")
+OKX_BUSINESS_WS_URL = os.getenv("OKX_BUSINESS_WS_URL", "wss://ws.okx.com/ws/v5/business")
+OKX_REST_URL = os.getenv("OKX_REST_URL", "https://www.okx.com")
+OKX_REST_POLL_INTERVAL_MS = int(os.getenv("OKX_REST_POLL_INTERVAL_MS", "200"))
+# GET /api/v5/market/books allows 40 requests / 2 s / IP
+OKX_REST_RATE_LIMIT_RPS = float(os.getenv("OKX_REST_RATE_LIMIT_RPS", "5.0"))

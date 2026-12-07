@@ -5,7 +5,9 @@ import logging
 import pytest
 
 from collectors.base import BaseExchangeCollector
-from collectors.bitget import BitgetCollector, PERP, SPOT, route_for
+from collectors.bitget import BitgetCollector, PERP, SPOT, route_for, v3_funding_symbol
+from collectors.gate import GateCollector
+from collectors.okx import OKXCollector
 from collectors.panther import PantherCollector
 
 
@@ -199,5 +201,208 @@ def test_bitget_starts_one_ws_loop_per_protocol_chunk():
         await asyncio.gather(*collector._start_ws_tasks())
     asyncio.run(run())
 
-    # 14 v2 symbols -> 2 connections (12 + 2), 1 v3 symbol -> 1 connection
-    assert sorted(urls) == sorted([collector.ws_url, collector.ws_url, collector.v3_ws_url])
+    # 14 v2 symbols -> 2 connections (12 + 2), 1 v3 symbol -> 1 connection, 15 funding channels -> 1 v3 connection
+    assert sorted(urls) == sorted([collector.ws_url, collector.ws_url, collector.v3_ws_url, collector.v3_ws_url])
+
+
+def test_bitget_funding_rate_maps_push_symbol_to_configured_name():
+    # Captured from wss://ws.bitget.com/v3/ws/public on 2026-12-07: subscribed as HYPEPERP, pushed as HYPEUSDC
+    writer = RecordingWriter()
+    collector = BitgetCollector(writer, ["BTCUSDT", "HYPEPERP"], market=PERP)
+    msg = {"action": "snapshot", "arg": {"instType": "usdc-futures", "topic": "funding-rate", "symbol": "HYPEUSDC"},
+           "data": [{"baseInterestRate": "0.0001", "cashDividend": "", "cashDividendNextUpdate": "",
+                     "fundingRate": "0.00005", "fundingRateInterval": "4", "impactMarginNotional": "10000",
+                     "lastFundingRate": "0.00005", "maxFundingRate": "0.02", "minFundingRate": "-0.02",
+                     "nextFundingRate": "0.00005", "nextUpdate": "1796630400000", "symbol": "HYPEUSDC"}],
+           "ts": 1796624088063}
+
+    asyncio.run(collector._handle_v3_ws_message(json.dumps(msg)))
+
+    write = writer.records[0]
+    assert (write["symbol"], write["market_type"], write["category"]) == ("HYPEPERP", "futures", "funding_rate")
+    assert write["record"]["timestamp"] == 1796624088063
+    assert write["record"]["rate"] == 0.00005
+    assert write["record"]["next_funding_time"] == 1796630400000
+
+
+def test_bitget_funding_subscribes_every_perp_on_v3():
+    perps = ["BTCUSDT", "HYPEPERP", "BTCUSD_CM"]
+    collector = BitgetCollector(RecordingWriter(), perps, market=PERP)
+    sent = []
+
+    class FakeWs:
+        async def send(self, payload):
+            sent.append(json.loads(payload))
+
+    asyncio.run(collector._subscribe_funding(perps, FakeWs()))
+
+    assert sent[0]["args"] == [
+        {"instType": "usdt-futures", "topic": "funding-rate", "symbol": "BTCUSDT"},
+        {"instType": "usdc-futures", "topic": "funding-rate", "symbol": "HYPEPERP"},
+        {"instType": "coin-futures", "topic": "funding-rate", "symbol": "BTCUSD_CM"},
+    ]
+    assert v3_funding_symbol("HYPEPERP") == "HYPEUSDC"
+
+
+def test_bitget_funding_connections_only_for_perp():
+    def ws_urls(market, symbols):
+        collector = BitgetCollector(RecordingWriter(), symbols, market=market)
+        urls = []
+
+        async def fake_loop(ws_url, subscribe_func, heartbeat_func, message_handler_func):
+            urls.append(ws_url)
+        collector._run_ws_loop = fake_loop
+
+        async def run():
+            await asyncio.gather(*collector._start_ws_tasks())
+        asyncio.run(run())
+        return urls, collector
+
+    spot_urls, spot = ws_urls(SPOT, ["BTCUSDT"])
+    assert spot_urls == [spot.ws_url]
+    # 49 USDT perps: 5 v2 market-data connections, 2 v3 funding connections (48 + 1)
+    perp_urls, perp = ws_urls(PERP, [f"S{i}USDT" for i in range(49)])
+    assert sorted(perp_urls) == sorted([perp.ws_url] * 5 + [perp.v3_ws_url] * 2)
+
+
+def test_gate_ticker_is_written_as_funding_rate():
+    # Captured from wss://fx-ws.gateio.ws/v4/ws/usdt on 2026-12-07
+    writer = RecordingWriter()
+    collector = GateCollector(writer, ["BTC_USDT"])
+    msg = {"time": 1796624088, "time_ms": 1796624088622, "channel": "futures.tickers", "event": "update",
+           "result": [{"contract": "BTC_USDT", "last": "48153.1", "mark_price": "48147.08",
+                       "funding_rate": "-0.0000671", "funding_rate_indicative": "-0.0000671",
+                       "funding_interval": 28800, "funding_offset": 0, "funding_next_apply": 1796630400,
+                       "index_price": "48177.11", "t": 1796624088474}]}
+
+    asyncio.run(collector._handle_ws_message(json.dumps(msg)))
+
+    write = writer.records[0]
+    assert (write["symbol"], write["market_type"], write["category"]) == ("BTC_USDT", "futures", "funding_rate")
+    assert write["record"]["timestamp"] == 1796624088474
+    assert write["record"]["rate"] == -0.0000671
+    assert write["record"]["next_funding_time"] == 1796630400000
+
+
+def test_gate_subscribes_to_tickers():
+    sent = []
+
+    class FakeWs:
+        async def send(self, payload):
+            sent.append(json.loads(payload))
+
+    asyncio.run(GateCollector(RecordingWriter(), ["BTC_USDT"])._subscribe_ws_streams(FakeWs(), ["BTC_USDT"]))
+
+    assert {"channel": "futures.tickers", "payload": ["BTC_USDT"]} in [
+        {"channel": m["channel"], "payload": m["payload"]} for m in sent]
+
+
+# ---------------------------------------------------------------- OKX
+
+
+def _okx(channel, data, inst="BTC-USDT-SWAP"):
+    return json.dumps({"arg": {"channel": channel, "instId": inst}, "data": data})
+
+
+def test_okx_messages_are_normalized():
+    # Payloads captured from wss://ws.okx.com/ws/v5/{public,business} on 2026-12-07
+    writer = RecordingWriter()
+    collector = OKXCollector(writer, ["BTC-USDT-SWAP"])
+    for raw in (
+        _okx("candle1m", [["1796624040000", "48044.1", "48175.1", "48039.0", "48140.8", "60759.17", "607.5917",
+                           "29238187.31080000", "0"]]),
+        _okx("trades-all", [{"instId": "BTC-USDT-SWAP", "tradeId": "3239735963", "px": "48072.9", "sz": "76.49",
+                             "side": "buy", "ts": "1796624179567", "source": "0"}]),
+        _okx("books5", [{"asks": [["48144.5", "137.14", "0", "15"], ["48144.6", "0.02", "0", "2"]],
+                         "bids": [["48144.4", "262.74", "0", "15"]], "instId": "BTC-USDT-SWAP",
+                         "ts": "1796624087701", "seqId": 362811044400}]),
+        _okx("bbo-tbt", [{"asks": [["48144.5", "137.14", "0", "15"]], "bids": [["48144.4", "262.74", "0", "15"]],
+                          "ts": "1796624087701", "seqId": 362811044400}]),
+        _okx("funding-rate", [{"formulaType": "withRate", "fundingRate": "-0.0001113192243616",
+                               "fundingTime": "1796630400000", "instId": "BTC-USDT-SWAP", "instType": "SWAP",
+                               "method": "current_period", "nextFundingRate": "", "nextFundingTime": "1796659200000",
+                               "ts": "1796624068637"}]),
+        "pong",
+        json.dumps({"event": "subscribe", "arg": {"channel": "books5", "instId": "BTC-USDT-SWAP"}, "connId": "x"}),
+        json.dumps({"event": "notice", "msg": "WebSocket port 8443 will be retired soon.", "code": "64010"}),
+    ):
+        asyncio.run(collector._handle_ws_message(raw))
+
+    by_category = {w["category"]: w for w in writer.records}
+    assert list(by_category) == ["kline_1m", "trades", "depth", "bbo", "funding_rate"]
+    assert all(w["exchange"] == "okx" and w["symbol"] == "BTC-USDT-SWAP" and w["market_type"] == "futures"
+               for w in writer.records)
+
+    kline = by_category["kline_1m"]["record"]
+    assert (kline["open_time"], kline["close_time"], kline["close"], kline["volume"]) == (
+        1796624040000, 1796624099999, 48140.8, 60759.17)
+    trade = by_category["trades"]["record"]
+    assert (trade["timestamp"], trade["price"], trade["quantity"], trade["side"], trade["trade_id"]) == (
+        1796624179567, 48072.9, 76.49, "buy", "3239735963")
+    depth = by_category["depth"]["record"]
+    assert depth["asks"] == [[48144.5, 137.14], [48144.6, 0.02]]
+    assert depth["version"] == "362811044400"
+    bbo = by_category["bbo"]["record"]
+    assert (bbo["bid_price"], bbo["bid_quantity"], bbo["ask_price"], bbo["ask_quantity"]) == (
+        48144.4, 262.74, 48144.5, 137.14)
+    funding = by_category["funding_rate"]["record"]
+    assert (funding["timestamp"], funding["rate"], funding["next_funding_time"]) == (
+        1796624068637, -0.0001113192243616, 1796630400000)
+
+
+def test_okx_channels_are_split_by_endpoint_and_funding_is_swap_only():
+    collector = OKXCollector(RecordingWriter(), ["BTC-USDT-SWAP", "BTC-USDT"])
+    assert collector.public_args() == [
+        {"channel": "books5", "instId": "BTC-USDT-SWAP"},
+        {"channel": "bbo-tbt", "instId": "BTC-USDT-SWAP"},
+        {"channel": "funding-rate", "instId": "BTC-USDT-SWAP"},
+        {"channel": "books5", "instId": "BTC-USDT"},
+        {"channel": "bbo-tbt", "instId": "BTC-USDT"},
+    ]
+    assert {a["channel"] for a in collector.business_args()} == {"candle1m", "trades-all"}
+    assert collector.monitored_streams() == [("okx", "futures", "BTC-USDT-SWAP"), ("okx", "spot", "BTC-USDT")]
+
+
+def test_okx_rest_error_code_raises():
+    collector = OKXCollector(RecordingWriter(), ["NOPE-USDT-SWAP"])
+
+    class FakeResponse:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def json(self, content_type=None):
+            return {"code": "51001", "msg": "Instrument ID does not exist."}
+
+    class FakeSession:
+        def get(self, *args, **kwargs):
+            return FakeResponse()
+
+    collector.session = FakeSession()
+    with pytest.raises(ValueError, match="51001"):
+        asyncio.run(collector._fetch_and_write_rest("NOPE-USDT-SWAP"))
+
+
+def test_gate_funding_is_written_on_change_or_once_a_minute():
+    writer = RecordingWriter()
+    collector = GateCollector(writer, ["BTC_USDT"])
+
+    def tick(t, rate, next_apply=1796630400):
+        return json.dumps({"channel": "futures.tickers", "event": "update", "time_ms": t,
+                           "result": [{"contract": "BTC_USDT", "funding_rate": rate, "funding_interval": 28800,
+                                       "funding_next_apply": next_apply, "t": t}]})
+
+    t0 = 1796624088000
+    for raw in (
+        tick(t0, "-0.0000671"),            # first push: written
+        tick(t0 + 1000, "-0.0000671"),     # unchanged: skipped
+        tick(t0 + 2000, "-0.0000698"),     # rate changed: written
+        tick(t0 + 30000, "-0.0000698"),    # unchanged: skipped
+        tick(t0 + 62000, "-0.0000698"),    # 60 s since last line: written
+        tick(t0 + 63000, "-0.0000698", next_apply=1796659200),  # next settlement changed: written
+    ):
+        asyncio.run(collector._handle_ws_message(raw))
+
+    assert [w["record"]["timestamp"] - t0 for w in writer.records] == [0, 2000, 62000, 63000]
